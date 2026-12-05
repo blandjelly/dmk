@@ -54,26 +54,74 @@ static volatile uint32_t s_usb_keyboard_queue_peak;
 static volatile uint32_t s_usb_keyboard_queue_full;
 #endif
 
+#ifndef KEYBOARD_REPORT_ENQUEUE_TRIES
+#define KEYBOARD_REPORT_ENQUEUE_TRIES 8
+#endif
+static volatile bool s_resync_pending;
+// Report taken from the queue but not yet accepted by TinyUSB (report_id 0: none), and the
+// last keyboard report TinyUSB accepted (the state the host is about to see).
+static queued_key_report_t s_staged;
+static USB_HID_KeyboardReport_TypeDef s_last_sent;
+
 // Resend current states after reconnect, even if no new event occurs.
 void USB_HID_ResyncKeyboard(void) {
     if (!s_keyboard_queue) return;
     taskENTER_CRITICAL();
-    xQueueReset(s_keyboard_queue);
     queued_key_report_t keyboard = {.report_id = 1, .keyboard = s_latest_keyboard_report};
     queued_key_report_t consumer = {.report_id = 2, .consumer = s_latest_consumer};
+    // Keep reset and both nonblocking sends atomic with queue producers.
+    xQueueReset(s_keyboard_queue);
+    s_staged.report_id = 0;
     xQueueSend(s_keyboard_queue, &keyboard, 0);
     xQueueSend(s_keyboard_queue, &consumer, 0);
     taskEXIT_CRITICAL();
 }
 
+static bool report_has_key(const USB_HID_KeyboardReport_TypeDef *r, uint8_t key) {
+    for (unsigned i = 0; i < sizeof(r->Keycodes); i++)
+        if (r->Keycodes[i] == key) return true;
+    return false;
+}
+
+// The host sees `sent`; `staged` and then `next` are waiting. Sending `next` in place of
+// `staged` loses nothing if the modifiers stay the same (their order against keys matters)
+// and no key changes in both steps (a press and release of one key, or a release and press).
+static bool keyboard_reports_mergeable(const USB_HID_KeyboardReport_TypeDef *sent,
+                                       const USB_HID_KeyboardReport_TypeDef *staged,
+                                       const USB_HID_KeyboardReport_TypeDef *next) {
+    if (sent->Modifier != staged->Modifier || staged->Modifier != next->Modifier) return false;
+    for (unsigned i = 0; i < sizeof(staged->Keycodes); i++) {
+        uint8_t key = staged->Keycodes[i];
+        if (key && !report_has_key(sent, key) && !report_has_key(next, key)) return false;
+        key = sent->Keycodes[i];
+        if (key && !report_has_key(staged, key) && report_has_key(next, key)) return false;
+    }
+    return true;
+}
+
 static void usb_keyboard_flush(void) {
-    queued_key_report_t report;
-    if (!s_keyboard_queue || !tud_mounted() || tud_suspended() || !tud_hid_ready() ||
-        xQueuePeek(s_keyboard_queue, &report, 0) != pdTRUE) return;
-    bool sent = report.report_id == 1
-        ? tud_hid_keyboard_report(1, report.keyboard.Modifier, report.keyboard.Keycodes)
-        : tud_hid_report(2, &report.consumer, sizeof(report.consumer));
-    if (sent) xQueueReceive(s_keyboard_queue, &report, 0);
+    if (s_resync_pending && s_keyboard_queue && !s_staged.report_id && uxQueueMessagesWaiting(s_keyboard_queue) == 0) {
+        s_resync_pending = false;
+        USB_HID_ResyncKeyboard();
+    }
+    if (!s_keyboard_queue || !tud_mounted() || tud_suspended() || !tud_hid_ready()) return;
+    // A report goes out at most once per completed transfer. When several keyboard reports
+    // wait (each scan with a change queues one), send the newest state they can be merged into.
+    queued_key_report_t next;
+    while (xQueuePeek(s_keyboard_queue, &next, 0) == pdTRUE) {
+        if (s_staged.report_id && (s_staged.report_id != 1 || next.report_id != 1 ||
+                                   !keyboard_reports_mergeable(&s_last_sent, &s_staged.keyboard, &next.keyboard)))
+            break;
+        xQueueReceive(s_keyboard_queue, &s_staged, 0);
+    }
+    if (!s_staged.report_id) return;
+    bool sent = s_staged.report_id == 1
+        ? tud_hid_keyboard_report(1, s_staged.keyboard.Modifier, s_staged.keyboard.Keycodes)
+        : tud_hid_report(2, &s_staged.consumer, sizeof(s_staged.consumer));
+    if (sent) {
+        if (s_staged.report_id == 1) s_last_sent = s_staged.keyboard;
+        s_staged.report_id = 0;
+    }
 }
 
 static bool usb_enqueue_key_report(const queued_key_report_t *report) {
@@ -84,7 +132,7 @@ static bool usb_enqueue_key_report(const queued_key_report_t *report) {
             tud_remote_wakeup();
         }
     }
-    while (tud_mounted() && !tud_suspended()) {
+    for (unsigned tries = 0; tries < KEYBOARD_REPORT_ENQUEUE_TRIES && tud_mounted() && !tud_suspended(); tries++) {
 #if defined(MATRIX_REPORT_BATCH) && defined(HHKB_SCAN_DIAGNOSTICS)
         if (uxQueueSpacesAvailable(s_keyboard_queue) == 0) s_usb_keyboard_queue_full++;
 #endif
@@ -96,6 +144,12 @@ static bool usb_enqueue_key_report(const queued_key_report_t *report) {
             if (s_usb_task_handle) xTaskNotifyGive(s_usb_task_handle);
             return true;
         }
+    }
+    if (tud_mounted() && !tud_suspended()) {
+        // Host stopped polling: drop and resend the latest full state later.
+        s_resync_pending = true;
+        if (s_usb_task_handle) xTaskNotifyGive(s_usb_task_handle);
+        return false;
     }
     return true;
 }
