@@ -111,6 +111,44 @@ class UsbReportGapsTest(unittest.TestCase):
             self.assertEqual(gaps.main([a, b]), 0)
         self.assertIn("comparison", out.getvalue())
 
+    def test_repeats(self):
+        ms = 1000
+        packets = [
+            (0, kb_report(8)),                 # E down
+            (80 * ms, kb_report()),            # E up
+            (86 * ms, kb_report(8)),           # E again after 6 ms: chatter
+            (90 * ms, kb_report()),            # 4 ms press
+            (300 * ms, kb_report(15)),         # L down
+            (380 * ms, kb_report()),
+            (500 * ms, kb_report(15)),         # L again after 120 ms: a double letter
+            (560 * ms, kb_report(), ),
+            (700 * ms, kb_report(4, mods=2)),  # Shift+A, Shift bounces while A is held
+            (730 * ms, kb_report(4)),
+            (740 * ms, kb_report(4, mods=2)),
+        ]
+        path = self.write(make_pcapng([(t, usbpcap_packet(p)) for t, p in packets]), ".pcapng")
+        events = list(gaps.interrupt_in_completions(path))
+        reports = [(ts, p) for ts, k, p in events if gaps.is_keyboard_report(p)]
+        repeats, totals = gaps.find_repeats(reports, 50)
+        self.assertEqual([r["key"] for r in repeats], ["E", "LShift"])
+        e = repeats[0]
+        self.assertAlmostEqual(e["time_s"], 0.086, places=6)
+        self.assertAlmostEqual(e["first_ms"], 80.0, places=3)
+        self.assertAlmostEqual(e["up_ms"], 6.0, places=3)
+        self.assertAlmostEqual(e["second_ms"], 4.0, places=3)
+        self.assertIsNone(repeats[1]["second_ms"])
+        self.assertEqual(totals["L"], 2)
+        self.assertEqual(totals["E"], 2)
+        self.assertEqual([r["key"] for r in gaps.find_repeats(reports, 150)[0]], ["E", "L", "LShift"])
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(gaps.main(["--repeats", path]), 0)
+        text = out.getvalue()
+        self.assertIn("within 20 ms: 2", text)
+        self.assertIn("E 1 of 2 presses", text)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(gaps.main([path, "--repeats", "150"]), 0)
+
     def test_no_keyboard_stream(self):
         path = self.write(make_pcapng([(0, usbpcap_packet(bytes(32), ep=0x83))]), ".pcapng")
         out = io.StringIO()

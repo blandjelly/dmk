@@ -18,6 +18,13 @@ The owner flashes the new Hybrid ANSI build and checks, in this order:
    changes and chords delivered in 1-2 reports instead of one per key.
 3. Normal use: typing, fast taps of one key during chords (none may be lost), Shift+letter order,
    media keys, sleep/wake, Bluetooth.
+4. Double activations: the owner sees different keys fire twice in normal typing with RT off.
+   Capture a few minutes of typing and run `usb_report_gaps.py --repeats` (keys released and
+   pressed again within 20 ms; `--repeats 50` for a wider window). The earlier captures already
+   show the pattern: a press of 3-7 ms, 4-8 ms up, then the real press (e.g. `rt_off_1000` Z at
+   36.0 s: 4 ms / 4 ms; `rt_on_1000_trill` X 11 of 75 presses). The key crosses the actuation
+   point, drops back below the release point and crosses again on the way down: a threshold or
+   hysteresis/calibration issue, not USB. Deliberate fast re-presses left keys up for 22 ms or more.
 
 ### USB captures (Windows, Wireshark + USBPcap, two series, the second on 2026-12-05)
 

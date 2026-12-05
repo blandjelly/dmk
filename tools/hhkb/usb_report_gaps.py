@@ -15,6 +15,13 @@ Examples:
   python usb_report_gaps.py rt_on_1000.pcapng rt_off_1000.pcapng rt_on_500.pcapng
   python usb_report_gaps.py --list capture.pcapng
   python usb_report_gaps.py --device 1:5 --csv gaps.csv capture.pcapng
+  python usb_report_gaps.py --repeats typing.pcapng      # keys pressed again within 20 ms
+  python usb_report_gaps.py --repeats 50 typing.pcapng   # ... within 50 ms
+
+--repeats lists keys that were released and pressed again shortly after, as an unwanted double
+activation (chatter) shows up. Fast deliberate re-presses of one key in the owner's captures
+left it up for 22 ms or more (usually 30-50 ms); a key bouncing at its actuation point comes back
+within a few ms. A very short press (the "1st"/"2nd" columns, a few ms) is another sign of chatter.
 """
 
 import argparse
@@ -179,6 +186,84 @@ def pressed_set(payload):
     return mods | keys
 
 
+USAGE_NAMES = {40: "Enter", 41: "Esc", 42: "Backspace", 43: "Tab", 44: "Space", 45: "-", 46: "=",
+               47: "[", 48: "]", 49: "\\", 51: ";", 52: "'", 53: "`", 54: ",", 55: ".", 56: "/",
+               57: "CapsLock", 73: "Insert", 74: "Home", 75: "PageUp", 76: "Delete", 77: "End",
+               78: "PageDown", 79: "Right", 80: "Left", 81: "Down", 82: "Up"}
+MOD_NAMES = ("LCtrl", "LShift", "LAlt", "LGui", "RCtrl", "RShift", "RAlt", "RGui")
+REPEAT_LIMIT_MS = 20.0
+
+
+def key_name(item):
+    kind, code = item
+    if kind == "mod":
+        return MOD_NAMES[code]
+    if 4 <= code <= 29:
+        return chr(ord("A") + code - 4)
+    if 30 <= code <= 39:
+        return "1234567890"[code - 30]
+    if 58 <= code <= 69:
+        return f"F{code - 57}"
+    return USAGE_NAMES.get(code, f"0x{code:02x}")
+
+
+def key_presses(reports):
+    """{key: [(press_s, release_s or None), ...]} from the sorted reports."""
+    presses = {}
+    prev = set()
+    for ts, payload in reports:
+        cur = pressed_set(payload)
+        for item in cur - prev:
+            presses.setdefault(item, []).append([ts, None])
+        for item in prev - cur:
+            presses[item][-1][1] = ts
+        prev = cur
+    return {k: [tuple(p) for p in v] for k, v in presses.items()}
+
+
+def find_repeats(reports, limit_ms=REPEAT_LIMIT_MS):
+    """Keys released and pressed again within limit_ms.
+
+    Returns (repeats, totals): repeats is a time-ordered list of dicts with the key name, the
+    time of the second press from the first report (s), how long the first press lasted, how long
+    the key was up and how long the second press lasted (ms, None if still held at the end);
+    totals counts all presses per key name.
+    """
+    reports = sorted(reports, key=lambda r: r[0])
+    if not reports:
+        return [], Counter()
+    start = reports[0][0]
+    repeats = []
+    totals = Counter()
+    for item, presses in key_presses(reports).items():
+        name = key_name(item)
+        totals[name] += len(presses)
+        for (p1, r1), (p2, r2) in zip(presses, presses[1:]):
+            up_ms = (p2 - r1) * 1000.0
+            if up_ms < limit_ms:
+                repeats.append({
+                    "key": name,
+                    "time_s": p2 - start,
+                    "first_ms": (r1 - p1) * 1000.0,
+                    "up_ms": up_ms,
+                    "second_ms": None if r2 is None else (r2 - p2) * 1000.0,
+                })
+    repeats.sort(key=lambda r: r["time_s"])
+    return repeats, totals
+
+
+def print_repeats(repeats, totals, limit_ms):
+    print(f"keys released and pressed again within {limit_ms:g} ms: {len(repeats)}")
+    if not repeats:
+        return
+    print(f"  {'time s':>9}  {'key':<10} {'1st ms':>8} {'up ms':>7} {'2nd ms':>8}")
+    for r in repeats:
+        second = "held" if r["second_ms"] is None else f"{r['second_ms']:.1f}"
+        print(f"  {r['time_s']:9.3f}  {r['key']:<10} {r['first_ms']:8.1f} {r['up_ms']:7.1f} {second:>8}")
+    per_key = Counter(r["key"] for r in repeats)
+    print("  per key: " + ", ".join(f"{k} {n} of {totals[k]} presses" for k, n in per_key.most_common()))
+
+
 def classify(gap_ms):
     for label, upper in GAP_CLASSES:
         if gap_ms < upper:
@@ -283,6 +368,18 @@ def main(argv=None):
     parser.add_argument("--list", action="store_true", help="list interrupt IN streams and exit")
     parser.add_argument("--device", type=parse_device, help="keyboard as BUS:DEVICE (see --list)")
     parser.add_argument("--csv", help="write every gap (file, ms) to this CSV file")
+    parser.add_argument("--repeats", nargs="?", type=float, const=REPEAT_LIMIT_MS, metavar="MS",
+                        help="list keys released and pressed again within MS ms "
+                             f"(default {REPEAT_LIMIT_MS:g}): double activations")
+    # "--repeats FILE": the optional MS must not swallow a capture name.
+    argv = list(sys.argv[1:] if argv is None else argv)
+    for i, arg in enumerate(argv):
+        if arg == "--repeats":
+            try:
+                float(argv[i + 1])
+            except (IndexError, ValueError):
+                argv.insert(i + 1, str(REPEAT_LIMIT_MS))
+            break
     args = parser.parse_args(argv)
 
     results = []
@@ -311,6 +408,8 @@ def main(argv=None):
         r = analyse(reports)
         results.append((path, key, r))
         print_result(path, key, r)
+        if args.repeats is not None:
+            print_repeats(*find_repeats(reports, args.repeats), args.repeats)
 
     if len(results) > 1:
         print_comparison(results)
