@@ -9,13 +9,14 @@
 - `HHKB_HYBRID` builds firmware for wireless Hybrid and Hybrid Type-S (enables SPI communications with Nordic nRF, battery management, profiles, and STOP mode).
 - `HHKB_JIS` enables support for the 69-key Japanese JIS matrix (sparse matrix, 15 columns, Kana/Henkan/Muhenkan keys, and arrow cluster).
 - `HHKB_SCAN_DIAGNOSTICS` adds measurement counters accessible over SWD.
+- `HHKB_OPAMP_SETTLE_US` (default 30) is the time the op-amp settles after it switches on, before the first key (R0 C0, Left Shift) is read, in USB (TIM2-paced) scans. Without it that key's reading depended on how long the op-amp was off, so its calibration did not repeat. It adds about 25 µs to each scan. `0` restores the old timing; calibrate again after changing it.
 
 ## Matrix Scanning
 
 - **ANSI (60 keys):** 15 columns × 4 rows matrix (all positions populated).
 - **JIS (69 keys):** 15 columns × 5 logical rows matrix (69 physical switches, active `populated` mask).
 
-DMK selects the multiplexer column, pulses `PC8` to discharge measurement capacitor `C57`, pulls the target row active `LOW`, waits for analog settling, performs ADC conversion, restores the row to `HIGH`, and proceeds to the next key. `PC14` powers the analog matrix circuit, `PC7` enables the op-amp, and `PA1` serves as `ADC1_IN1`.
+At the start of each scan DMK switches the op-amp on and waits `HHKB_OPAMP_SETTLE_US` before the first key. DMK selects the multiplexer column, pulses `PC8` to discharge measurement capacitor `C57`, pulls the target row active `LOW`, waits for analog settling, performs ADC conversion, restores the row to `HIGH`, and proceeds to the next key. `PC14` powers the analog matrix circuit, `PC7` enables the op-amp, and `PA1` serves as `ADC1_IN1`.
 
 The timer-driven scanner is enabled by default. [VIA](https://www.usevia.app/) selects 50, 125, 250, 500, or 1000 Hz (1000 Hz targets a 950 µs loop period). The scanner runs directly from SRAM, with TIM2 providing precision analog delays.
 

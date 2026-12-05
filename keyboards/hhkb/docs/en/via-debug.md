@@ -129,6 +129,8 @@ From **Start calibration** until **Finish and save**, physical keys remain visib
 - **Print status to HID Console:** Prints the calibration progress to the VIA HID Console. During a calibration it also lists the keys not pressed yet as matrix positions (`[CAL] missing: R0 C1 ...`); the `row,col` labels in `via.json` name the key at each position.
 - **Finish and save:** Validates and commits calibration to EEPROM.
 
+Calibrate again after updating from a build without the op-amp settle time (`HHKB_OPAMP_SETTLE_US`, see [Config](config.md)): it can shift resting readings, those of Left Shift (R0 C0) the most.
+
 Outside an explicit calibration session, baseline and peak remain fixed: runtime ADC spikes do not expand the saved range. Recalibrate after changing domes, silencing rings or key travel.
 
 - **Actuation point:** Actuation depth (0.1–4.0 mm in 0.1 mm steps). Single keys can override it in the **Key actuation** tab.

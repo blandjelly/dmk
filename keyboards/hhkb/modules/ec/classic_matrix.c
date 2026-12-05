@@ -11,6 +11,11 @@
 #include "task.h"
 
 
+// Settle time of the sense OpAmp after it switches on, before the first key (R0 C0) is read.
+#ifndef HHKB_OPAMP_SETTLE_US
+#define HHKB_OPAMP_SETTLE_US 30
+#endif
+
 static inline void delay_us_nop(uint32_t us) {
     for (volatile uint32_t i = 0; i < us * 6; i++) {
         __NOP();
@@ -302,6 +307,9 @@ bool hhkb_matrix_scan_raw(matrix_row_t current_matrix[]) {
 
     GPIOB->BSRR = HHKB_ROW_MASK;    // Deselect all rows
     GPIOC->BSRR = (1U << 7); // Enable OpAmp
+#if HHKB_OPAMP_SETTLE_US > 0
+    uint16_t opamp_on = (uint16_t)TIM2->CNT;
+#endif
 
     GPIOC->BSRR = (1U << 6);
     GPIOB->BRR  = (1U << 15);
@@ -327,6 +335,14 @@ bool hhkb_matrix_scan_raw(matrix_row_t current_matrix[]) {
     uint8_t pending_col = 0, pending_row = 0;
     uint16_t pending_val = 0;
 
+#if HHKB_OPAMP_SETTLE_US > 0
+    // R0 C0 (L-Shift) is read first. Right after the OpAmp switches on its reading depends on
+    // how long the OpAmp was off, so its calibration did not repeat. Give the OpAmp a fixed
+    // settle time first; the time spent preparing the scan above counts towards it. TIM2-paced
+    // (USB) scans only: battery scans keep their timing.
+    if (RCC->APB1ENR & RCC_APB1ENR_TIM2EN)
+        while ((uint16_t)((uint16_t)TIM2->CNT - opamp_on) < HHKB_OPAMP_SETTLE_US * HHKB_SCAN_TIMER_TICKS_PER_US) {}
+#endif
     for (uint8_t col = 0; col < MATRIX_COLS; col++) {
         if (col == 8) {
             GPIOC->BRR  = (1U << 6);
