@@ -1,35 +1,75 @@
 # Handoff: HHKB scan rate and calibration work
 
-State at the end of the session of 2026-11-23, branch `feat/hhkb-per-key-rt` (blandjelly/dmk).
+State at the end of the session of 2026-12-05, branch `feat/hhkb-per-key-rt` (blandjelly/dmk).
 Hardware: the owner's **HHKB Hybrid ANSI** (AHUX01), USB, VIA in Chrome. The owner flashes `.hfb`
 files built from the stock `HHKB800_FW_A048.hfb` plus our STM32 `.bin` (`tools/hhkb/patch_hybrid_hfb.py`
 or `tools/hhkb/hhkb.html`). Built files live in `build/` (ignored by git); rebuild them as needed.
 
-## Next session: waiting for the owner's USB capture results (2026-11-25)
+## Next session: hardware test of the report merging and the OpAmp settle (2026-12-05)
 
-The owner will send host-side USB captures; verify them first.
+The owner flashes the new Hybrid ANSI build and checks, in this order:
 
-- Background: the HID Console showed `matrix=1000 Hz` and `usb_loop` about 497 Hz idle, 468-490 Hz
-  with RT on and fast typing (RT off: steady 497). `usb_loop` counts passes of the USB task
-  (2 ms fallback wait, woken by notifications), not the polling rate, which is fixed at 1000 Hz by
-  `bInterval=1`. The small drop with RT is the 2-tick wait stretched to 3 ticks by higher-priority
-  work. A large drop means USB task starvation. Docs: `keyboards/hhkb/docs/en/via-debug.md`.
-- Upstream context: in aroum/dmk#8 the author reported "~1000 Hz scan and 1000 Hz USB polling with
-  SOF sync and RT". Their SOF lock (`dev`, `keyboards/hhkb/modules/ec/sof_lock.c`) phase-locks TIM2
-  to USB SOF; their Classic ANSI logs show `lead=950` (the clamp) and `age` about 949 us, with rare
-  peaks about 2.9 ms. The owner posts our reply there (drafted in the session of 2026-11-25; no PRs
-  for now, the author has other plans for some features).
-- Test plan given to the owner (Windows, Wireshark + USBPcap, HHKB on USB, VIA closed, debug flags
-  off): four 30 s captures of 4-8 key chords and fast trills in Notepad: `rt_on_1000`, `rt_off_1000`,
-  `rt_on_500`, `rt_off_500` (`.pcapng`).
-- Analyse with `python3 tools/hhkb/usb_report_gaps.py <files>` (`--list`, `--device BUS:DEV`,
-  `--csv`). It has only been tested on synthetic captures: if a real file fails to parse, fix the
-  USBPcap/pcapng reader first.
-- What to look for: gaps inside bursts (< 3.5 ms). Mostly ~1 ms means each queued report made the
-  next frame; more ~2/~3 ms with RT on at 1000 Hz than with RT off means the USB task misses frames.
-  Windows timestamps bunch (gaps < 0.75 ms next to longer ones): compare captures, not absolute
-  numbers. At 500 Hz chords spread over 2 ms scans, so more ~2 ms there is normal.
-- Then: summarise for the owner, optionally as a follow-up comment in aroum/dmk#8.
+1. **Calibrate all keys again** (the OpAmp settle shifts resting readings, R0 C0 most). Then judge
+   R0 C0 (L-Shift) with a diagnostic build or `[REST]`: base and peak should now repeat between
+   calibrations (before: base 249-335, peak 2416-2938). If R0 C0 still varies, try 60 us
+   (`HHKB_OPAMP_SETTLE_US=60` in the `-d` list).
+2. Wireshark capture `rt_on_1000_chords` again and run `tools/hhkb/usb_report_gaps.py`. Expected:
+   still no gap below 3 ms (the per-report limit is unchanged), but more reports with 2+ key
+   changes and chords delivered in 1-2 reports instead of one per key.
+3. Normal use: typing, fast taps of one key during chords (none may be lost), Shift+letter order,
+   media keys, sleep/wake, Bluetooth.
+
+### USB captures (Windows, Wireshark + USBPcap, two series, the second on 2026-12-05)
+
+`usb_report_gaps.py` read the real USBPcap files without changes; timestamps are aligned to USB
+frames (no bunching), so gaps are exact to about 0.1 ms.
+
+| Capture | Reports | Shortest gap | ~1 ms | ~2 ms | ~3 ms | 2+ changes/report |
+| --- | --- | --- | --- | --- | --- | --- |
+| rt_on_1000 | 1351 | 2.98 ms | 0 | 0 | 32 | 5 % |
+| rt_off_1000 | 1437 | 1.81 ms | 0 | 3 | 129 | 6 % |
+| rt_on_500 | 1646 | 1.00 ms | 6 | 346 | 21 | 13 % |
+| rt_off_500 | 1239 | 0.98 ms | 5 | 260 | 5 | 12 % |
+| rt_on_1000_chords | 1342 | 2.95 ms | 0 | 0 | 11 | 7.5 % |
+| rt_off_1000_chords | 1105 | 1.93 ms | 0 | 11 | 112 | 9 % |
+| rt_on_1000_trill | 288 | 2.99 ms | 0 | 0 | 6 | 0 % |
+| rt_off_1000_trill | 194 | 3.00 ms | 0 | 0 | 1 | 0 % |
+
+- **At 1000 Hz the keyboard sends at most one report per 3 ms**, chords and trills alike; RT off
+  leaves a little more room (a few 2 ms gaps). At 500 Hz reports follow the 2 ms scans (mostly even
+  gaps, 21 % exactly 2 ms).
+- Cause (from the code, not measured directly): the scan (priority 3) takes about 860 us of every
+  1 ms; the key task and the USB task (priority 2) share the rest. Each scan with a change queues
+  one report (`MATRIX_REPORT_BATCH` merges changes within one scan only), and `usb_keyboard_flush`
+  sends one report per completed transfer. That cycle needs about three of the short windows, and
+  a chord queues one report per key: 8 keys took at least about 21 ms.
+- Upstream (`aroum/dmk` main/dev, 236 commits since our merge base) has not changed this: same
+  `usb.c` batching, same one-report flush. Its SOF lock aims at the age of one report, not
+  throughput; its matrix priority changes (`1e1f811`, `5519dcc`) match what our fork already does.
+
+### Changes of this session
+
+- `app_usb_tinyusb.c`: `usb_keyboard_flush` keeps the report taken from the queue in `s_staged`
+  until TinyUSB accepts it and merges waiting keyboard reports into the newest one, unless the
+  modifiers change or a key would change twice (press+release of one key, or release+press) against
+  `s_last_sent`. Consumer reports keep their place. Test: `tests/hhkb_classic/test_usb_report_queue.py`.
+- Ported from upstream `a64b546`: bounded enqueue retries (`KEYBOARD_REPORT_ENQUEUE_TRIES` 8) with
+  a full-state resync when the host stops polling, queue reset atomic with producers, and the
+  dynamic layer index check in `layers.c`.
+- `classic_matrix.c`: `HHKB_OPAMP_SETTLE_US` (default 30): after the OpAmp switches on, TIM2-paced
+  scans wait until 30 us have passed before the first key (the scan preparation counts towards it).
+  Battery scans are unchanged. Emulator: scan 720 -> 744 us on Hybrid ANSI (hardware about +27 us,
+  so about 880 us; headroom to 1 ms about 120 us). `hhkb_matrix_scan_raw` +32 B (RAM function).
+- Flash: the changes cost about 400 B. As upstream does (`fd851b2`, `5da676c`), cold
+  configuration/storage code is now built with LTO (`vial.c`, `ec_settings.c`,
+  `hhkb_keymap_storage.c`, `hhkb_via_controls.c`; `-Oz` for `vial.c` and keymap storage), set in
+  `keyboards/hhkb/modules/ec/module.cmake`. The scan, matrix task, ISRs and FreeRTOS port are not
+  in LTO. Every weak function of `vial.c` that HHKB overrides is overridden from one of these files
+  (checked: the strong code is linked). Do not add `usb_descriptors.c` to LTO without upstream's
+  `296fccc` (its weak diagnostic stubs were inlined).
+- Sizes with GCC 13.2 (free flash / free RAM of 20480): Hybrid ANSI 80 B / 408 B, Hybrid JIS
+  16 B / 48 B, Classic ANSI 11288 B / 664 B, Classic JIS 11048 B / 160 B. Hybrid JIS is again at
+  its limit.
 
 ## What was done
 
@@ -151,9 +191,9 @@ The owner will send host-side USB captures; verify them first.
      baseline and can then never pass the threshold. Possible firmware fix: delay or lengthen the
      capture, or reject keys whose capture reads far above their previous baseline.
    - Ask the owner for the `[CAL] missing:` output and the Calibration Monitor log of one session.
-4. **Hybrid builds are at their flash limit** with GCC 13.2: after the OpAmp filler change 16 B free
-   on Hybrid ANSI, 56 B on Hybrid JIS (diagnostic Hybrid ANSI with GCC 14: 20 B). Hybrid JIS has
-   about 104 B RAM free and no deferred calibration. Any further change needs savings elsewhere.
+4. **Hybrid builds are at their flash limit** with GCC 13.2. Since 2026-12-05 cold settings/storage
+   code is built with LTO; after that session Hybrid ANSI has 80 B free, Hybrid JIS 16 B (RAM 48 B
+   free on Hybrid JIS). Any further change needs savings elsewhere.
 5. Not tested on hardware: Classic and JIS builds of these changes. Battery (Bluetooth) mode
    passed on 2026-11-24 with the release build of `0329054` (see below).
 6. The scan budget at 1000 Hz now has about 200-250 us left on Hybrid ANSI. The EC stream and
@@ -193,6 +233,8 @@ build on another board (`[REST]` prints the R0 C0 sample: 60 s idle, 2 min typin
 5 s). If the spread is similar there, try a fixed OpAmp settle time after it switches on, before
 the first key (diagnostic builds with 15, 30 and 60 us; the scan has about 110-150 us of
 headroom at 1000 Hz), pick the shortest that makes R0 C0 stable, then recalibrate all keys.
+**2026-12-05:** the owner chose a fixed 30 us settle without the test series
+(`HHKB_OPAMP_SETTLE_US`, see the top of this file); it awaits the hardware check.
 
 ## Mapping of matrix positions to keys (ANSI)
 
