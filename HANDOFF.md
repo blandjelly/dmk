@@ -205,6 +205,34 @@ frames (no bunching), so gaps are exact to about 0.1 ms.
    passed on 2026-11-24 with the release build of `0329054` (see below).
 6. The scan budget at 1000 Hz now has about 200-250 us left on Hybrid ANSI. The EC stream and
    heavy console output still push the rate below 1000 Hz; that is expected for a debug feature.
+7. **Double activations in normal typing** (reported 2026-12-05 on the release build `0329054`):
+   different keys, Rapid Trigger off, now and then a letter appears twice. Not tied to one key.
+   - Seen in the owner's USB captures with `usb_report_gaps.py --repeats` (keys released and pressed
+     again within 20 ms). Every case has the same shape: a press of 3-7 ms, 4-9 ms up, then the
+     real press. RT off: `rt_off_1000` Z at 36.0 s (4.0 / 4.0 ms, then 49 ms), X at 39.7 s
+     (19 ms up, borderline); `rt_off_500` K at 25.8 s (8.9 ms up). RT on: `rt_on_1000` I, 9, 4, 3
+     (press 4-7 ms, up 4-8 ms); `rt_on_1000_trill` X 11 of 75 presses, Z 4 of 69. Deliberate fast
+     re-presses of one key (chord captures) left it up for 22 ms or more, so 20 ms separates them.
+   - So the key crosses its actuation point on the way down, falls back below its release point
+     for a few scans and crosses again. In classic mode (`rt_update_curve`) release needs
+     `act_pm - release_pm`, default 0.4 mm (100 permille) below the actuation point, so the
+     normalized reading drops by at least that much for a few ms. Not a USB effect (the reports
+     only carry what the key logic decided; the new report merging never merges a key that changes
+     twice).
+   - Candidates, none checked yet: (a) a reading dip or glitch while the key passes the tactile
+     point; (b) crosstalk: another key of the same column or row changing at the same moment shifts
+     the reading (readings depend on scan timing and neighbours, see "ADC readings depend on scan
+     timing"); (c) a small calibrated range on the affected keys (100 permille is then only a few
+     counts); (d) the owner's VIA settings (small release hysteresis, per-key actuation points).
+     With RT on, the RT release sensitivity is smaller than the classic hysteresis, which fits the
+     many cases in the RT trill capture.
+   - Next: the owner captures a few minutes of normal typing on the new build (after a fresh
+     calibration) and reports the keys; run `--repeats` (and `--repeats 50`). Ask for the VIA
+     settings (actuation, release hysteresis, per-key overrides) and "Print status to HID Console"
+     ranges of the affected keys. Check whether another key changed within a few ms of each case
+     (crosstalk). Possible firmware cures, each with a cost: require the actuation point on two
+     consecutive scans (about 1 ms latency at 1000 Hz), or a minimum time a key stays up/down
+     (debounce in the key logic). Flash on Hybrid is nearly full (item 4).
 
 ## Pre-release tests of `d2d362c` (diagnostic `4fd5f99`, 2026-11-24, Hybrid ANSI, USB)
 
