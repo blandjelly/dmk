@@ -367,6 +367,16 @@ if [[ "$KBD_BASE" == "hhkb" && "$MCU" == "stm32l072" ]]; then
 fi
 HRD_PROBE="${SCRIPT_DIR}/platforms/milandr/dep/probe/jlink4swd.cfg"
 
+# HHKB builds need GCC 16 to fit (tools/hhkb/get_arm_gcc.sh); use it once it has been fetched.
+if [[ "$KBD_BASE" == "hhkb" && "$MCU" == "stm32l072" ]]; then
+    HHKB_GCC_BIN="${XDG_CACHE_HOME:-$HOME/.cache}/dmk/arm-gcc-16.2.0/usr/bin"
+    [[ -x "$HHKB_GCC_BIN/arm-none-eabi-gcc" ]] && export PATH="$HHKB_GCC_BIN:$PATH"
+    HHKB_GCC_MAJOR=$(arm-none-eabi-gcc -dumpversion 2>/dev/null | cut -d. -f1)
+    if [[ -n "$HHKB_GCC_MAJOR" && "$HHKB_GCC_MAJOR" -lt 16 ]]; then
+        echo -e "${YELLOW}HHKB builds need GCC 16 (found ${HHKB_GCC_MAJOR}); run tools/hhkb/get_arm_gcc.sh${NC}"
+    fi
+fi
+
 if [[ "$CLEAN" == true ]]; then
     echo -e "${YELLOW}${MSG_CLEAN_DIR}${NC}"
     rm -rf "$BUILD_DIR"

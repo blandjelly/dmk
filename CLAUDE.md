@@ -42,13 +42,20 @@ git submodule update --init --depth 1 platforms/raspberrypi/pico-sdk
 Output: `build/hhkb-script/dmk_hhkb_stm32l072{,.bin}` (Classic also gets an `.hfb`).
 Extra defines go in the same `-d` list, e.g. `HHKB_SCAN_DIAGNOSTICS`.
 
-- CI (`.github/workflows/build_test.yml`) uses Ubuntu `gcc-arm-none-eabi` **13.2**. Every release
-  variant must link with it. Flash and RAM are nearly full: check `text` and the RAM total of
-  `.data + .bss + ._user_heap_stack` (20480 bytes) for all four variants after a change.
-- GCC 14 makes smaller code. Diagnostic Hybrid builds (`HHKB_SCAN_DIAGNOSTICS`) only fit with it.
-  `developer.arm.com` may be blocked in cloud sessions; the xPack build from GitHub releases works:
-  `https://github.com/xpack-dev-tools/arm-none-eabi-gcc-xpack/releases/download/v14.2.1-1.1/xpack-arm-none-eabi-gcc-14.2.1-1.1-linux-x64.tar.gz`
-  (put its `bin/` first on `PATH` for one build).
+- **Compiler: GCC 16.2** (binutils 2.47, newlib 4.6). No Arm or xPack build of GCC 16 exists yet, so
+  `tools/hhkb/get_arm_gcc.sh` fetches pinned Arch Linux packages (SHA-256 checked) into
+  `~/.cache/dmk/arm-gcc-16.2.0`; `build_all.sh` uses that location for HHKB builds by itself and warns
+  when an older GCC would be used. CI runs the same script. Linux x86_64 only; the packages are
+  unpacked with `tar --zstd` or, without zstd, Python `zstandard` through `uv`.
+- Sizes (free flash / free RAM of 20480), 2026-12-15: Hybrid ANSI 3432 B / 416 B, Hybrid JIS
+  3416 B / 64 B, Classic ANSI 14664 B / 672 B, Classic JIS 14448 B / 184 B; diagnostic Hybrid
+  ANSI (`HHKB_SCAN_DIAGNOSTICS`) 2256 B / 104 B. With
+  Ubuntu's GCC 13.2 Hybrid ANSI had 80 B and Hybrid JIS 16 B of flash left; GCC 14.2 gives about
+  1.3 KB, GCC 15.2 less than 14. Check `text` and the RAM total of
+  `.data + .bss + ._user_heap_stack` for all four variants after a change: Hybrid JIS RAM is the
+  tightest. GCC 16 puts about 48 B more code into RAM (`hhkb_matrix_scan_raw`, `rt_update_curve`).
+- A compiler change alters the timing of the RAM-resident scan code and therefore the readings:
+  recalibrate after flashing a build from another compiler.
 - Hybrid update files: `python3 tools/hhkb/patch_hybrid_hfb.py --layout ansi <app.bin> HHKB800_FW_A048.hfb <out.hfb>`.
   The stock PFU file is not in the repo; the owner supplies it. `hhkb.html` does the same in a browser.
 

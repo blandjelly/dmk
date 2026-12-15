@@ -103,10 +103,14 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Install Toolchain and Dependencies
+      - name: Install Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake ninja-build gcc-arm-none-eabi libnewlib-arm-none-eabi
+          sudo apt-get install -y build-essential cmake ninja-build zstd
+
+      # GCC 16 (pinned Arch Linux packages): the HHKB builds no longer fit with Ubuntu's GCC 13.2.
+      - name: Install Arm GCC 16
+        run: tools/hhkb/get_arm_gcc.sh
 
       - name: Install uv
         uses: astral-sh/setup-uv@v10.3.3
@@ -147,10 +151,14 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Install Toolchain and Dependencies
+      - name: Install Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake ninja-build gcc-arm-none-eabi libnewlib-arm-none-eabi
+          sudo apt-get install -y build-essential cmake ninja-build zstd
+
+      # GCC 16 (pinned Arch Linux packages): the Hybrid builds no longer fit with Ubuntu's GCC 13.2.
+      - name: Install Arm GCC 16
+        run: tools/hhkb/get_arm_gcc.sh
 
       - uses: astral-sh/setup-uv@v10.3.3
 
