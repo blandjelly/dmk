@@ -113,7 +113,9 @@ static volatile uint8_t s_dbg_row = 0;
 static volatile uint16_t s_dbg_raw = 0;
 static volatile uint16_t s_dbg_norm = 0;
 static volatile bool s_dbg_down = false;
-static uint16_t s_last_reported_raw[MATRIX_COLS][MATRIX_ROWS];
+// EC stream only: the last reported reading of each key in 16-count steps (a 12-bit ADC value
+// >> 4). One byte per key: with GCC 16 Hybrid JIS had no RAM left for two.
+static uint8_t s_last_reported_raw[MATRIX_COLS][MATRIX_ROWS];
 static uint32_t s_last_reported_down_mask[MATRIX_MASK_WORDS];
 
 static inline bool is_reported_down(uint8_t col, uint8_t row) {
@@ -815,7 +817,7 @@ void hhkb_debug_feed_sample(uint8_t col, uint8_t row, uint16_t raw, uint16_t nor
     // 1. Immediate notification on state transitions (Press / Release)
     if (is_pressed != was_pressed) {
         set_reported_down(col, row, is_pressed);
-        s_last_reported_raw[col][row] = raw;
+        s_last_reported_raw[col][row] = (uint8_t)(raw >> 4);
         s_dbg_col = col;
         s_dbg_row = row;
         s_dbg_raw = raw;
@@ -828,9 +830,10 @@ void hhkb_debug_feed_sample(uint8_t col, uint8_t row, uint16_t raw, uint16_t nor
 
     // 2. Continuous travel updates while key is pressed or significantly actuated (travel >= 5%)
     if (is_pressed || norm >= 50) {
-        int16_t diff = (int16_t)(raw - s_last_reported_raw[col][row]);
-        if (diff > 40 || diff < -40) {
-            s_last_reported_raw[col][row] = raw;
+        // Three steps of 16 counts: a change of about 40 counts or more, as before.
+        int16_t diff = (int16_t)((raw >> 4) - s_last_reported_raw[col][row]);
+        if (diff > 2 || diff < -2) {
+            s_last_reported_raw[col][row] = (uint8_t)(raw >> 4);
             s_dbg_col = col;
             s_dbg_row = row;
             s_dbg_raw = raw;
@@ -839,8 +842,8 @@ void hhkb_debug_feed_sample(uint8_t col, uint8_t row, uint16_t raw, uint16_t nor
             debug_console_printf("[EC] R%u C%u : raw=%u base=%u peak=%u travel=%u%% %s\r\n",
                 row, col, raw, base, s_cal_peak[col][row], norm / 10, is_pressed ? "DN" : "UP");
         }
-    } else if (norm < 50 && !is_pressed && s_last_reported_raw[col][row] != base) {
-        s_last_reported_raw[col][row] = base;
+    } else if (norm < 50 && !is_pressed && s_last_reported_raw[col][row] != (uint8_t)(base >> 4)) {
+        s_last_reported_raw[col][row] = (uint8_t)(base >> 4);
     }
 }
 
