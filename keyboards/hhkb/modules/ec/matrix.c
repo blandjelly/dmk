@@ -395,6 +395,9 @@ void matrix_task(void *pvParameters) {
         previous_scan_start = scan_start;
 #endif
         hhkb_matrix_scan_raw(s_matrix_state);
+#ifdef HHKB_CHATTER_TRAP
+        hhkb_trap_post_scan(s_matrix_state);
+#endif
 #ifdef HHKB_SCAN_1KHZ
         uint16_t scan_end = (uint16_t)TIM2->CNT;
 #endif

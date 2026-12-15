@@ -198,6 +198,9 @@ typedef struct {
     bool is_calibrating;
     bool debug_topre;
     bool changed;
+#ifdef HHKB_CHATTER_TRAP
+    uint16_t trap_dt; // time from the previous release (or column switch) to this sample's release
+#endif
 } scan_ctx_t;
 
 // The reading depends on how long each key's scan step takes. Recording calibration samples
@@ -210,6 +213,52 @@ static uint16_t s_cal_vals[MATRIX_COLS][MATRIX_ROWS];
 
 __attribute__((noinline)) static void scan_calibrate_deferred(bool capture) {
     hhkb_cal_process_scan(s_cal_vals, capture);
+}
+#endif
+
+#ifdef HHKB_CHATTER_TRAP
+// Chatter trap (diagnostic builds): keeps the last ADC samples of a few keys in motion and prints
+// them to the HID console when a key changes state twice with fewer than HHKB_TRAP_QUIET scans in
+// between (a press, release and press again, as the double activations seen in USB captures).
+// With every sample it keeps the time from the previous row release (or column switch) to this
+// row's release: an interrupt or a longer key step before the strobe shows there.
+// During the scan a watched key only stores its sample (trap_store); the rest runs after the scan,
+// from matrix.c (hhkb_trap_post_scan).
+#include "usb_descriptors.h"
+#ifndef HHKB_TRAP_SLOTS
+#define HHKB_TRAP_SLOTS 3       // keys watched at once
+#endif
+#define HHKB_TRAP_LEN 24        // samples kept per key
+#define HHKB_TRAP_QUIET 10      // scans without a change that end a watch
+#define HHKB_TRAP_WATCH_PM 100  // an unpressed key at 10 % of its range or more is watched
+#define HHKB_TRAP_SWEEP_COLS 3  // columns checked for such keys after each scan
+enum { TRAP_FREE, TRAP_WATCH, TRAP_READY };
+typedef struct {
+    uint16_t v[HHKB_TRAP_LEN];  // ADC sample; bit 15: the key was pressed after this sample
+    uint8_t dt[HHKB_TRAP_LEN];  // TIM2 ticks (0.25 us) since the previous release or column switch
+    uint16_t cur, cur_dt;       // sample of the scan in progress, stored by trap_store()
+    uint16_t event;             // number of the event, once ready
+    uint8_t key;                // (col << 3 | row) + 1 while watched, 0 otherwise
+    uint8_t col, row, pos, count, quiet, changes;
+    bool down;
+    volatile uint8_t state;
+} trap_slot_t;
+static trap_slot_t s_trap[HHKB_TRAP_SLOTS];
+static uint8_t s_trap_watch[MATRIX_COLS];     // watched keys: bit row of col
+static matrix_row_t s_trap_rows[MATRIX_ROWS]; // key states after the previous scan
+static uint8_t s_trap_sweep;
+static volatile uint32_t s_trap_events, s_trap_noslot, s_trap_dropped;
+
+// RAM-resident like its caller (scan_process); runs only for the watched keys.
+__attribute__((section(".RamFunc"), noinline))
+static void trap_store(uint8_t key, uint16_t val, uint16_t dt) {
+    for (trap_slot_t *t = s_trap; t < s_trap + HHKB_TRAP_SLOTS; t++) {
+        if (t->key == key) {
+            t->cur = val;
+            t->cur_dt = dt;
+            return;
+        }
+    }
 }
 #endif
 
@@ -254,6 +303,11 @@ static void scan_process(scan_ctx_t *ctx, uint8_t col, uint8_t row, uint16_t val
     if (is_pressed) *matrix_row |= (matrix_row_t)(1U << col);
     else *matrix_row &= (matrix_row_t)~(1U << col);
     if (*matrix_row != prev_row) ctx->changed = true;
+#ifdef HHKB_CHATTER_TRAP
+    // The key processed here is the one sampled last, so trap_dt is still its own.
+    if (__builtin_expect((s_trap_watch[col] >> row) & 1U, 0))
+        trap_store((uint8_t)((col << 3 | row) + 1), val, ctx->trap_dt);
+#endif
 }
 
 #ifdef HHKB_SCAN_DIAGNOSTICS
@@ -283,6 +337,163 @@ void hhkb_rest_report(void) {
     debug_console_printf("[REST] keys=%u avg=%d min=%d@R%uC%u max=%d@R%uC%u | R0C0 raw=%u base=%u\r\n", n,
                          n ? (int)(sum / (int32_t)n) : 0, min, min_rc >> 4, min_rc & 15u, max, max_rc >> 4,
                          max_rc & 15u, s_diag_raw[0][0], hhkb_get_cal_baseline(0, 0));
+}
+#endif
+
+#ifdef HHKB_CHATTER_TRAP
+// Starts watching a key in a free slot (changes: state changes already seen, 0 or 1).
+static void trap_start(uint8_t col, uint8_t row, bool down, uint8_t changes) {
+    for (unsigned i = 0; i < HHKB_TRAP_SLOTS; i++) {
+        trap_slot_t *t = &s_trap[i];
+        if (t->state != TRAP_FREE) continue;
+        t->col = col;
+        t->row = row;
+        t->key = (uint8_t)((col << 3 | row) + 1);
+        t->pos = t->count = t->quiet = 0;
+        t->changes = changes;
+        t->down = down;
+        t->cur = UINT16_MAX;
+        t->state = TRAP_WATCH;
+        s_trap_watch[col] |= (uint8_t)(1U << row);
+        return;
+    }
+    if (changes) s_trap_noslot++; // a key changed while every slot was busy
+}
+
+// Matrix task, after each scan: state of the watched keys, new watches.
+void hhkb_trap_post_scan(const matrix_row_t *rows) {
+    bool enabled = !hhkb_is_calibrating();
+#ifdef HHKB_HYBRID
+    if (hhkb_hybrid_on_battery()) enabled = false; // no HID console
+#endif
+    for (unsigned i = 0; i < HHKB_TRAP_SLOTS; i++) {
+        trap_slot_t *t = &s_trap[i];
+        if (t->state != TRAP_WATCH) continue;
+        if (!enabled) { // calibration or battery: stop watching
+            s_trap_watch[t->col] &= (uint8_t)~(1U << t->row);
+            t->key = 0;
+            t->state = TRAP_FREE;
+            continue;
+        }
+        bool down = (rows[t->row] >> t->col) & 1U;
+        t->v[t->pos] = t->cur == UINT16_MAX ? UINT16_MAX : (uint16_t)((t->cur & 0x0FFFU) | (down ? 0x8000U : 0U));
+        t->dt[t->pos] = t->cur_dt > 255U ? 255U : (uint8_t)t->cur_dt;
+        t->cur = UINT16_MAX;
+        t->pos = (uint8_t)((t->pos + 1U) % HHKB_TRAP_LEN);
+        if (t->count < 255) t->count++;
+        if (down != t->down) {
+            t->down = down;
+            if (t->changes < 255) t->changes++;
+            t->quiet = 0;
+        } else if (++t->quiet >= HHKB_TRAP_QUIET) {
+            s_trap_watch[t->col] &= (uint8_t)~(1U << t->row);
+            t->key = 0;
+            if (t->changes >= 2) {
+                t->event = (uint16_t)++s_trap_events;
+                t->state = TRAP_READY;
+            } else {
+                t->state = TRAP_FREE;
+            }
+        }
+    }
+    // A key that changed without a watch starts one; its sample of this scan is not kept.
+    for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
+        matrix_row_t diff = rows[r] ^ s_trap_rows[r];
+        s_trap_rows[r] = rows[r];
+        while (enabled && diff) {
+            uint8_t c = (uint8_t)__builtin_ctz(diff);
+            diff &= (matrix_row_t)(diff - 1U);
+            if (!((s_trap_watch[c] >> r) & 1U)) trap_start(c, r, (rows[r] >> c) & 1U, 1);
+        }
+    }
+    if (!enabled) return;
+    // Keys on their way down (classic, or Rapid Trigger not yet armed): ext is the last reading.
+    for (unsigned n = 0; n < HHKB_TRAP_SWEEP_COLS; n++) {
+        uint8_t c = s_trap_sweep;
+        s_trap_sweep = (uint8_t)((c + 1U) % MATRIX_COLS);
+        for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
+            const rt_key_t *k = &s_rt_keys[c][r];
+            if (!((s_trap_watch[c] >> r) & 1U) && !k->down && !k->latched && k->ext >= HHKB_TRAP_WATCH_PM)
+                trap_start(c, r, false, 0);
+        }
+    }
+}
+
+// Header, then samples and times, oldest first, 12 per line. Returns the length, 0 after the last.
+static int trap_format(const trap_slot_t *t, uint8_t line, char *buf, size_t size) {
+    unsigned n = t->count < HHKB_TRAP_LEN ? t->count : HHKB_TRAP_LEN;
+    unsigned lines = (n + 11U) / 12U;
+    if (line == 0) {
+        const rt_key_t *k = &s_rt_keys[t->col][t->row];
+        rt_cfg_t cfgs[HHKB_RT_PROFILES + 1];
+        uint8_t lo[MATRIX_COLS], hi[MATRIX_COLS];
+        hhkb_get_scan_cfgs(cfgs, lo, hi);
+        const rt_cfg_t *cfg = &cfgs[((lo[t->col] >> t->row) & 1U) | (((hi[t->col] >> t->row) & 1U) << 1)];
+        unsigned act = k->act_pm ? k->act_pm : cfg->act_pm;
+        unsigned range = k->scale ? (unsigned)(((uint32_t)RT_FULL_SCALE << 16) / k->scale) : 0;
+        // Thresholds in permille of the range and, without the travel curve, in ADC counts.
+        unsigned act_raw = k->base + act * range / 1000U;
+        if (cfg->rt_enabled)
+            return snprintf(buf, size, "[CHAT] #%u R%u C%u RT%s base=%u range=%u act=%upm(%u) press=%upm release=%upm lost=%lu/%lu\r\n",
+                            t->event, t->row, t->col, ec_curve_lut ? " curve" : "", k->base, range, act, act_raw,
+                            cfg->press_pm, cfg->release_pm, (unsigned long)s_trap_noslot,
+                            (unsigned long)s_trap_dropped);
+        unsigned rel = act > cfg->release_pm ? act - cfg->release_pm : 0;
+        return snprintf(buf, size, "[CHAT] #%u R%u C%u classic%s base=%u range=%u act=%upm(%u) rel=%upm(%u) lost=%lu/%lu\r\n",
+                        t->event, t->row, t->col, ec_curve_lut ? " curve" : "", k->base, range, act, act_raw, rel,
+                        k->base + rel * range / 1000U, (unsigned long)s_trap_noslot, (unsigned long)s_trap_dropped);
+    }
+    if (line > 2U * lines) return 0;
+    bool times = line > lines;
+    unsigned first = ((times ? line - lines : line) - 1U) * 12U;
+    unsigned start = (t->pos + HHKB_TRAP_LEN - n) % HHKB_TRAP_LEN;
+    int len = snprintf(buf, size, "[CHAT] %c", times ? 't' : 'v');
+    for (unsigned i = first; i < n && i < first + 12U && len > 0 && (size_t)len < size; i++) {
+        unsigned j = (start + i) % HHKB_TRAP_LEN;
+        if (times) len += snprintf(buf + len, size - (size_t)len, " %u", t->dt[j]);
+        else if (t->v[j] == UINT16_MAX) len += snprintf(buf + len, size - (size_t)len, " x");
+        else len += snprintf(buf + len, size - (size_t)len, " %u%s", t->v[j] & 0x0FFFU, (t->v[j] & 0x8000U) ? "*" : "");
+    }
+    if (len > 0 && (size_t)len + 2U < size) {
+        buf[len++] = '\r';
+        buf[len++] = '\n';
+        buf[len] = '\0';
+    }
+    return len;
+}
+
+// USB task, every loop: prints one line of a finished trap when the console has room for it.
+void hhkb_trap_poll(void) {
+    static uint8_t slot = HHKB_TRAP_SLOTS, line;
+    static uint16_t wait;
+    if (slot == HHKB_TRAP_SLOTS) {
+        for (slot = 0; slot < HHKB_TRAP_SLOTS && s_trap[slot].state != TRAP_READY; slot++) {}
+        if (slot == HHKB_TRAP_SLOTS) return;
+        line = 0;
+        wait = 0;
+    }
+    trap_slot_t *t = &s_trap[slot];
+    char buf[112];
+    int len = trap_format(t, line, buf, sizeof(buf));
+    if (len > 0 && debug_console_space() < (size_t)len) {
+        if (++wait < 1000U) return;
+        s_trap_dropped++; // nobody reads the console
+        len = 0;
+    }
+    if (len <= 0) {
+        t->state = TRAP_FREE;
+        slot = HHKB_TRAP_SLOTS;
+        return;
+    }
+    wait = 0;
+    debug_console_write(buf, (size_t)len);
+    line++;
+}
+
+void hhkb_trap_print_status(void) {
+    debug_console_printf("[CHAT] trap on: events=%lu lost: no slot=%lu console=%lu\r\n",
+                         (unsigned long)s_trap_events, (unsigned long)s_trap_noslot,
+                         (unsigned long)s_trap_dropped);
 }
 #endif
 
@@ -375,7 +586,13 @@ bool hhkb_matrix_scan_raw(matrix_row_t current_matrix[]) {
 
             __set_PRIMASK(saved_primask);
 
+#ifdef HHKB_CHATTER_TRAP
+            uint16_t released = (uint16_t)TIM2->CNT;
+            ctx.trap_dt = (uint16_t)(released - settle_start);
+            settle_start = released;
+#else
             settle_start = (uint16_t)TIM2->CNT;
+#endif
 #ifdef HHKB_SCAN_DIAGNOSTICS
             s_diag_raw[col][row] = val;
 #endif

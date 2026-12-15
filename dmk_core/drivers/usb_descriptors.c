@@ -413,6 +413,10 @@ static uint32_t s_usb_loop_prev = 0;
 
 void vial_diag_task(void) {
     s_usb_loop_total++;
+#ifdef HHKB_CHATTER_TRAP
+    extern void hhkb_trap_poll(void);
+    hhkb_trap_poll();
+#endif
     uint32_t now = xTaskGetTickCount();
     uint32_t elapsed_ticks = now - s_last_diag_tick;
     if (elapsed_ticks >= pdMS_TO_TICKS(1000)) {
@@ -537,6 +541,15 @@ void debug_console_write(const char *buf, size_t len) {
         usb_notify_task();
     }
 }
+
+#ifdef HHKB_CHATTER_TRAP
+// Bytes debug_console_write can take now (it drops a message that does not fit whole).
+size_t debug_console_space(void) {
+    uint16_t head = s_console_head;
+    uint16_t tail = s_console_tail;
+    return (tail > head) ? (size_t)(tail - head - 1) : (size_t)(CONSOLE_BUF_SIZE - 1 - (head - tail));
+}
+#endif
 
 void debug_console_printf(const char *fmt, ...) {
     char tmp[128];
