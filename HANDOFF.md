@@ -1,13 +1,171 @@
 # Handoff: HHKB scan rate and calibration work
 
-State at the end of the session of 2026-12-05, branch `feat/hhkb-per-key-rt` (blandjelly/dmk).
+State at the end of the session of 2026-12-15, branch `claude/kind-feynman-lsy5td` (blandjelly/dmk):
+three commits on top of `feat/hhkb-per-key-rt` (`ab3d235`), not merged there yet.
 Hardware: the owner's **HHKB Hybrid ANSI** (AHUX01), USB, VIA in Chrome. The owner flashes `.hfb`
 files built from the stock `HHKB800_FW_A048.hfb` plus our STM32 `.bin` (`tools/hhkb/patch_hybrid_hfb.py`
 or `tools/hhkb/hhkb.html`). Built files live in `build/` (ignored by git); rebuild them as needed.
 
-## Next session: hardware test of the report merging and the OpAmp settle (2026-12-05)
+## Next session: chatter trap on hardware (2026-12-15)
 
-The owner flashes the new Hybrid ANSI build and checks, in this order:
+Goal: see the ADC samples of a key that changes state twice within a few scans (open item 7)
+before choosing a fix. The USB captures cannot show more (see "Results of the 2026-12-15 session").
+
+**Build:** Hybrid ANSI with `HHKB_CHATTER_TRAP`, commit `6e231d8`, GCC 16.2. The owner received
+`dmk_hhkb_hybrid_ansi_chattertrap_6e231d8.bin` (64120 B, version stamp `26.12.15-6e231d8`,
+SHA-256 `fecbd9c9608036f2f049a941682226ece84039391328dcceb26821ae543e052a`; 1416 B flash and
+24 B RAM free). To rebuild (the version stamp carries the build date):
+
+```bash
+tools/hhkb/get_arm_gcc.sh
+./build_all.sh -b hhkb --mcu stm32l072 -d "HHKB_HYBRID,HHKB_CHATTER_TRAP" -c
+```
+
+**Procedure for the owner:**
+
+1. Make the `.hfb` from the `.bin` and the stock `HHKB800_FW_A048.hfb` (`hhkb.html`, or
+   `patch_hybrid_hfb.py --layout ansi`), flash it, connect over USB.
+2. **Calibrate all keys again.** The compiler changed from GCC 13.2 to 16.2 and the trap adds a
+   little work per key: the emulated scan grew from 743 us (`0410826`, GCC 13.2) to 755 us (GCC 16.2)
+   and 768 us (with the trap); release to strobe 5.88 -> 6.08 -> 6.36 us per key. Readings shift
+   with this timing. "Print status to HID Console" should report 60/60.
+3. Settings as in the earlier tests: 1000 Hz, ADC oversampling off, travel curve off, actuation
+   1.5 mm, release hysteresis 0.4 mm, EC Matrix Stream **off** (it shifts readings and fills the
+   console).
+4. Open VIA's HID Console. Type normally for 3-5 minutes with Rapid Trigger off, partly slowly
+   (slow typing gave the most double activations). Then Rapid Trigger on (press 0.3 mm,
+   release 0.2 mm), chords and trills for about a minute, X among them.
+5. Press "Print status to HID Console" (HHKB Settings -> Debug): the trap adds the line
+   `[CHAT] trap on: events=N lost: no slot=A console=B`.
+6. Save all `[CHAT]` lines to a file, noting which part was RT off and which RT on. Optional: a
+   Wireshark capture in parallel; `usb_report_gaps.py --repeats` then shows the same events on the
+   host side, and their count against `events=` shows whether the trap missed some.
+
+**What the trap does** (`classic_matrix.c`, after the scan in `hhkb_trap_post_scan` from `matrix.c`):
+
+- Watches up to 3 keys at once. A key gets a watch when it changes state without one, or when an
+  unpressed key (classic mode, or RT not yet armed) reads 10 % of its range or more (3 columns are
+  checked after each scan, so every key once per 5 scans). Calibration and battery mode stop it.
+- For each watched key it keeps the last 24 samples (one per scan) and, with each sample, the time
+  from the previous row's release (or the column switch) to this row's release, in TIM2 ticks of
+  0.25 us, capped at 255. A longer previous key step or an interrupt before the strobe shows there;
+  between the C57 release and the ADC sample interrupts are off on USB.
+- A watch ends after 10 scans without a change. If the key changed state twice or more, the trace
+  is printed from the USB task, one line per loop when the console has room. A trace that waits
+  for 1000 loops is dropped (`console=`); a change while all 3 slots are busy counts `no slot=`.
+- Output of one event:
+
+  ```
+  [CHAT] #1 R2 C2 classic base=300 range=2500 act=375pm(1237) rel=275pm(987) lost=0/0
+  [CHAT] v 310 520 940 1180 1250* 1010* 960 1300* 1500* 1600* 1610* 1612*
+  [CHAT] v ...
+  [CHAT] t 44 44 44 44 44 44 44 44 44 44 44 44
+  [CHAT] t ...
+  ```
+
+  (illustration, not a real log). `v`: raw ADC samples, oldest first; `*`: pressed after that
+  sample; `x`: no valid sample. `t`: the times of the same samples. The header has the key's
+  calibration and its thresholds in permille of the range and, without the travel curve, in ADC
+  counts. With RT on it reads `RT base=.. range=.. act=..pm(..) press=..pm release=..pm`. `lost`
+  is `no slot/console` so far.
+
+**How to read the traces and what follows from them:**
+
+- One or two samples jump by more than the hysteresis (classic: 100 pm, about 250 counts on a
+  2500-count range; RT release 0.2 mm = 50 pm) and come back, and their `t` is clearly longer than
+  the key's other `t` values: the jump comes from timing. Fix without latency: make the time before
+  each strobe constant (interrupts off from the discharge wait on, or the processing of the
+  previous key bounded).
+- Jumps with normal `t`, at random levels: electrical noise. Jumps always at the same level on the
+  way down: the signal itself is not monotonic there (the key's mechanics). Fix for both: a state
+  change needs two consecutive scans that agree (1 scan of latency), or a release shortly after a
+  press must last some scans. Both cost flash (Hybrid JIS has about 3.4 KB with GCC 16).
+- Samples alternating between two levels every other scan (as L-Shift pressed, about 2550 and
+  2940, see "Open observation" below): an interaction of the TIM2 scan period with USB interrupts.
+- No events while the parallel capture shows repeats: check the `lost` counters; the trap's own
+  timing (13 us more per scan) may also change how often it happens.
+
+The trap is for diagnosis only; do not combine it with `HHKB_SCAN_DIAGNOSTICS` (no RAM). Host test:
+`tests/hhkb_classic/test_chatter_trap.py`.
+
+## Results of the 2026-12-15 session
+
+### Changes (branch `claude/kind-feynman-lsy5td`)
+
+- `487fe48`: the EC stream keeps one byte per key for the last reported reading (`raw >> 4`,
+  threshold about 40 counts as before): 60 B RAM on ANSI, 75 B on JIS. Needed for GCC 16 on Hybrid
+  JIS (it overflowed RAM by 8 B).
+- `c9d9ab1`: HHKB builds use **GCC 16.2** (binutils 2.47, newlib 4.6). No Arm or xPack build of
+  GCC 16 exists, so `tools/hhkb/get_arm_gcc.sh` fetches pinned Arch Linux packages (SHA-256 checked)
+  into `~/.cache/dmk/arm-gcc-16.2.0`; `build_all.sh` picks that location for HHKB and warns about an
+  older GCC; CI (`build_test.yml`, HHKB jobs only) runs the script. Linux x86_64 only.
+  Free flash / free RAM, Hybrid ANSI and Hybrid JIS:
+
+  | GCC | Hybrid ANSI | Hybrid JIS |
+  | --- | --- | --- |
+  | 13.2 (Ubuntu, CI before) | 80 B / 408 B | 16 B / 48 B |
+  | 14.2 (xPack) | 1364 B / 384 B | 1300 B / 24 B |
+  | 15.2 (xPack) | 1060 B / 376 B | 948 B / 8 B |
+  | 16.2 (Arch), with `487fe48` | 3432 B / 416 B | 3416 B / 64 B |
+
+  Classic with GCC 16.2: ANSI 14664 B / 672 B, JIS 14448 B / 184 B. GCC 16 keeps about 48 B more
+  code in RAM (`hhkb_matrix_scan_raw`, `rt_update_curve`); the emulated scan is 12 us longer
+  (743.1 -> 754.9 us). Recalibrate after switching compilers.
+- `6e231d8`: the chatter trap above (only with `HHKB_CHATTER_TRAP`; release builds are
+  byte-identical to the builds before it apart from the version stamp).
+- Tests: `bash tests/run_all_tests.sh` passes (69 Python tests, 4 new).
+
+### Hardware check of `0410826` (report merging, 30 us OpAmp settle)
+
+- The owner's `dmk_hhkb_hybrid_ansi_0410826.bin` is byte-identical to `0410826` built with
+  Ubuntu GCC 13.2 (later commits on the branch change docs, tools and tests only).
+- L-Shift after one calibration: base 285, peak 2900, inside the earlier spread (base 249-335,
+  peak 2416-2938): inconclusive. The owner finds it minor and agrees to drop the 30 us settle if
+  that helps the scan budget.
+
+### USB captures, series 3 and 4 (2026-12-15)
+
+Owner's settings: 1000 Hz unless named, ADC oversampling off, travel curve off, actuation 1.5 mm,
+release hysteresis 0.4 mm, the same for every key, custom calibration 60/60. Without the travel
+curve VIA's millimetres are fractions of the signal range (4 mm = 1000 pm): actuation at 375 pm,
+release at 275 pm. Rapid Trigger: press 0.3 mm (75 pm), release 0.2 mm (50 pm), bottom dead zone
+0.5 mm unless named. Double activations: `--repeats`, cases where the first press and the gap
+both lasted 10 ms or less, per press.
+
+| Capture | Settings | Reports | Shortest gap | 2+ changes/report | Presses/s | Double activations |
+| --- | --- | --- | --- | --- | --- | --- |
+| accord1000rt | RT on | 2548 | 4.00 ms | 10.1 % | 23 | 1.48 % (21; X 10 of 118) |
+| test3_accord1000RT_deadzone1mm | RT on, bottom dead zone 1.0 mm | 3081 | 3.99 ms | 11.0 % | 25 | 1.84 % (32) |
+| accord1000 | RT off | 2632 | 3.96 ms | 12.7 % | 19-23 | 0 % |
+| test2_accord500 | RT off, 500 Hz | 2538 | 1.00 ms | 13.2 % | 19-23 | 0.07 % |
+| typing1000 | RT off | 2056 | 3.93 ms | 1.5 % | 10.3 | 0.29 % (3) |
+| test2_typing500 | RT off, 500 Hz | 2112 | 1.00 ms | 0.4 % | 4.9 | 0.28 % (3) |
+| test4_typing1000_1mm | RT off, actuation 1.0 mm | 2362 | 4.00 ms | 0.7 % | 4.7 | 0.76 % (9) |
+
+**Report rate:** worse than before the report merging. At 1000 Hz no gap is shorter than 3.9 ms
+(before 1.8-3 ms) and the most common gap inside bursts is 6 ms (`accord1000`: 627 x 6 ms,
+114 x 5 ms, 48 x 4 ms). Chords still go out at about 0.85 reports per key change; bursts of 11-12
+changes took 9-11 reports and 64-71 ms. At 500 Hz a report follows each scan (96.6 % of burst gaps
+are 2 ms) and a chord of 3+ changes reaches the host in 11.4 ms on average against 20.6 ms at
+1000 Hz. So the merging works and the limit at 1000 Hz is CPU time: the scan (about 880 us on
+hardware, including the 30 us busy OpAmp settle) leaves the key and USB tasks too little.
+**Today 500 Hz delivers chords about twice as fast as 1000 Hz**; the owner may use 500 Hz until
+this is fixed (open item 8).
+
+**Double activations:** the bottom-rebound idea is refuted. A higher actuation point (1.0 mm) and
+a larger bottom dead zone (1.0 mm) did not reduce them; slow typing raised them. At 500 Hz the false
+press and the gap last **one scan** each (E 2 ms / 2 ms; R changed state four times, 1-2 ms apart);
+the 6 ms / 6 ms seen at 1000 Hz was only the report-rate limit. No neighbouring key changed at the
+same time. The scan rate makes no difference (0.28 % at 500 Hz, 0.29 % at 1000 Hz), so removing
+the OpAmp settle will probably not cure it. Reading: near the actuation point a key's reading
+jumps for one scan by more than the hysteresis and comes back. A slow key spends longer near the
+threshold, hence more cases; RT needs a smaller jump, hence 5-6 times more. Candidates: timing
+(an interrupt or a longer key step before the strobe), noise, or alternating readings as seen on
+L-Shift. The chatter trap is meant to tell these apart.
+
+## Hardware test of the report merging and the OpAmp settle (2026-12-05, results above)
+
+The owner was to flash the new Hybrid ANSI build and check, in this order:
 
 1. **Calibrate all keys again** (the OpAmp settle shifts resting readings, R0 C0 most). Then judge
    R0 C0 (L-Shift) with a diagnostic build or `[REST]`: base and peak should now repeat between
@@ -54,7 +212,7 @@ frames (no bunching), so gaps are exact to about 0.1 ms.
   `usb.c` batching, same one-report flush. Its SOF lock aims at the age of one report, not
   throughput; its matrix priority changes (`1e1f811`, `5519dcc`) match what our fork already does.
 
-### Changes of this session
+### Changes of the 2026-12-05 session
 
 - `app_usb_tinyusb.c`: `usb_keyboard_flush` keeps the report taken from the queue in `s_staged`
   until TinyUSB accepts it and merges waiting keyboard reports into the newest one, unless the
@@ -198,13 +356,15 @@ frames (no bunching), so gaps are exact to about 0.1 ms.
      baseline and can then never pass the threshold. Possible firmware fix: delay or lengthen the
      capture, or reject keys whose capture reads far above their previous baseline.
    - Ask the owner for the `[CAL] missing:` output and the Calibration Monitor log of one session.
-4. **Hybrid builds are at their flash limit** with GCC 13.2. Since 2026-12-05 cold settings/storage
-   code is built with LTO; after that session Hybrid ANSI has 80 B free, Hybrid JIS 16 B (RAM 48 B
-   free on Hybrid JIS). Any further change needs savings elsewhere.
+4. **Flash on Hybrid builds.** With GCC 13.2 Hybrid ANSI had 80 B free and Hybrid JIS 16 B. Since
+   2026-12-15 HHKB builds use GCC 16.2: Hybrid ANSI 3432 B, Hybrid JIS 3416 B free; RAM is now the
+   tighter limit (Hybrid JIS 64 B free, Hybrid ANSI 416 B). Check all four variants after a change.
 5. Not tested on hardware: Classic and JIS builds of these changes. Battery (Bluetooth) mode
    passed on 2026-11-24 with the release build of `0329054` (see below).
-6. The scan budget at 1000 Hz now has about 200-250 us left on Hybrid ANSI. The EC stream and
-   heavy console output still push the rate below 1000 Hz; that is expected for a debug feature.
+6. The scan budget at 1000 Hz had about 200-250 us left on Hybrid ANSI before the 30 us OpAmp
+   settle (`0410826`) and GCC 16 (+12 us emulated); see item 8 for what that leaves the other
+   tasks. The EC stream and heavy console output still push the rate below 1000 Hz; that is
+   expected for a debug feature.
 7. **Double activations in normal typing** (reported 2026-12-05 on the release build `0329054`):
    different keys, Rapid Trigger off, now and then a letter appears twice. Not tied to one key.
    - Seen in the owner's USB captures with `usb_report_gaps.py --repeats` (keys released and pressed
@@ -233,6 +393,24 @@ frames (no bunching), so gaps are exact to about 0.1 ms.
      (crosstalk). Possible firmware cures, each with a cost: require the actuation point on two
      consecutive scans (about 1 ms latency at 1000 Hz), or a minimum time a key stays up/down
      (debounce in the key logic). Flash on Hybrid is nearly full (item 4).
+   - **2026-12-15:** captures of the release build `0410826` (table in "Results of the 2026-12-15
+     session"): 0.28-0.29 % of presses in normal typing with RT off, 0.76 % with slow typing at
+     1.0 mm actuation, 1.5-1.8 % with RT on, about 0 % in fast chords. At 500 Hz the false press
+     and the gap last one scan each, so the reading jumps for one scan near the actuation point;
+     a bottom rebound is ruled out, and no neighbour changes at the same time. Owner's settings:
+     actuation 1.5 mm (375 pm, curve off), hysteresis 0.4 mm (100 pm), RT press 0.3 mm / release
+     0.2 mm, no per-key overrides. Next: the chatter trap build (top of this file); choose the
+     fix from its traces.
+8. **Report rate at 1000 Hz is limited by CPU time** (2026-12-15 captures of `0410826`): at least
+   about 4 ms between reports, mostly 6 ms; a chord takes about 20.6 ms against 11.4 ms at 500 Hz,
+   where a report follows every scan. The report merging works (at 500 Hz). Ideas, none tried:
+   - Switch the OpAmp on from a second TIM2 compare channel (CC2, unused) about 30 us before the
+     scan instead of waiting busily at its start: the other tasks get those 30 us back each scan
+     while L-Shift keeps a fixed settle time. Or drop the settle (the owner agrees if it helps).
+   - Shorten the report path (scan -> key task -> USB task), e.g. let the key task hand the
+     report to TinyUSB directly. Measure first: Debug flag "Polling Rate Monitor" (`[RATE]`
+     `usb_loop`, any build) and `work_max` of a `HHKB_SCAN_DIAGNOSTICS` build.
+   - Until then 500 Hz is the better setting for the owner.
 
 ## Pre-release tests of `d2d362c` (diagnostic `4fd5f99`, 2026-11-24, Hybrid ANSI, USB)
 
