@@ -4,8 +4,8 @@ DMK is a FreeRTOS keyboard firmware for several MCUs. This fork (blandjelly/dmk,
 works on the **HHKB Professional** port: STM32L072 application in Bank 2 (`0x08010000`, 64 KiB),
 Topre electrostatic-capacitive matrix read through an ADC, Rapid Trigger, VIA settings.
 The owner tests on a **Hybrid ANSI** board (model AHUX01). Read `HANDOFF.md` first: it holds the
-current state, open items and hardware measurements. `UPSTREAM_DEV_ANALYSIS.md` compares the fork
-with upstream `dev` and plans the pull requests to it.
+next step, open items and the findings that matter for the scan. `UPSTREAM_DEV_ANALYSIS.md` compares
+the fork with upstream `dev` and plans the pull requests to it.
 
 ## Layout
 
@@ -40,18 +40,17 @@ git submodule update --init --depth 1 platforms/raspberrypi/pico-sdk
 ```
 
 Output: `build/hhkb-script/dmk_hhkb_stm32l072{,.bin}` (Classic also gets an `.hfb`).
-Extra defines go in the same `-d` list, e.g. `HHKB_SCAN_DIAGNOSTICS` (`[SCAN]`/`[REST]` lines) or
-`HHKB_CHATTER_TRAP` (do not flash: it starves the USB task, see HANDOFF.md; `[CHAT]` sample traces of keys that change state twice within about 10 scans;
-see `classic_matrix.c` and HANDOFF.md; on Hybrid ANSI it leaves 24 B of RAM, so do not combine the two).
+Extra defines go in the same `-d` list, e.g. `HHKB_SCAN_DIAGNOSTICS` (`[SCAN]`/`[REST]` lines).
+Do not flash `HHKB_CHATTER_TRAP` builds: they starve the USB task (see HANDOFF.md).
 
 - **Compiler: GCC 16.2** (binutils 2.47, newlib 4.6). No Arm or xPack build of GCC 16 exists yet, so
   `tools/hhkb/get_arm_gcc.sh` fetches pinned Arch Linux packages (SHA-256 checked) into
   `~/.cache/dmk/arm-gcc-16.2.0`; `build_all.sh` uses that location for HHKB builds by itself and warns
   when an older GCC would be used. CI runs the same script. Linux x86_64 only; the packages are
   unpacked with `tar --zstd` or, without zstd, Python `zstandard` through `uv`.
-- Sizes (free flash / free RAM of 20480), 2026-12-15: Hybrid ANSI 3432 B / 416 B, Hybrid JIS
-  3416 B / 64 B, Classic ANSI 14664 B / 672 B, Classic JIS 14448 B / 184 B; diagnostic Hybrid
-  ANSI (`HHKB_SCAN_DIAGNOSTICS`) 2256 B / 104 B. With
+- Sizes (free flash / free RAM of 20480), 2026-12-29: Hybrid ANSI 3352 B / 408 B, Hybrid JIS
+  3336 B / 56 B, Classic ANSI 14624 B / 664 B, Classic JIS 14408 B / 168 B; diagnostic Hybrid
+  ANSI (`HHKB_SCAN_DIAGNOSTICS`, measured 2026-12-15) 2256 B / 104 B. With
   Ubuntu's GCC 13.2 Hybrid ANSI had 80 B and Hybrid JIS 16 B of flash left; GCC 14.2 gives about
   1.3 KB, GCC 15.2 less than 14. Check `text` and the RAM total of
   `.data + .bss + ._user_heap_stack` for all four variants after a change: Hybrid JIS RAM is the
@@ -75,6 +74,8 @@ Some Python tests cut code blocks out of the C sources by text (e.g. the `if (ca
 - The ADC reading of a key depends on scan timing: how long the previous key's processing takes
   before the next strobe, and similar effects. Changes that alter per-key timing shift readings;
   compare resting values against the calibration baseline after such a change (see HANDOFF.md).
+- Over USB `scan_report` confirms a press on two scans in a row; it runs on whole rows after the scan
+  so the time per key stays the same. Put other per-scan work there too, and count its time.
 - `tools/hhkb/scan_emu.py` (needs `pip install unicorn pyelftools`) runs one scan of a built ELF:
   `time`, `gaps` (release-to-strobe intervals), `profile`, `cal`. It underestimates hardware time
   by roughly 10-30 %; trust differences between builds more than absolute numbers.
