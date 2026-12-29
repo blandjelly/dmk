@@ -41,7 +41,7 @@ git submodule update --init --depth 1 platforms/raspberrypi/pico-sdk
 
 Output: `build/hhkb-script/dmk_hhkb_stm32l072{,.bin}` (Classic also gets an `.hfb`).
 Extra defines go in the same `-d` list, e.g. `HHKB_SCAN_DIAGNOSTICS` (`[SCAN]`/`[REST]` lines) or
-`HHKB_CHATTER_TRAP` (`[CHAT]` sample traces of keys that change state twice within about 10 scans;
+`HHKB_CHATTER_TRAP` (do not flash: it starves the USB task, see HANDOFF.md; `[CHAT]` sample traces of keys that change state twice within about 10 scans;
 see `classic_matrix.c` and HANDOFF.md; on Hybrid ANSI it leaves 24 B of RAM, so do not combine the two).
 
 - **Compiler: GCC 16.2** (binutils 2.47, newlib 4.6). No Arm or xPack build of GCC 16 exists yet, so

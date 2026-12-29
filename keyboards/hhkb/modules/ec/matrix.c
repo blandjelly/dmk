@@ -317,6 +317,8 @@ void matrix_task(void *pvParameters) {
             if (!wake) {
                 matrix_row_t probe[MATRIX_ROWS] = {0};
                 hhkb_matrix_scan_raw(probe);
+                // On USB power a press counts from the second scan in a row (scan_report).
+                if (!battery) hhkb_matrix_scan_raw(probe);
                 for (unsigned row = 0; row < MATRIX_ROWS; ++row) {
                     if (probe[row]) wake = true;
                 }

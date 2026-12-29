@@ -197,7 +197,6 @@ typedef struct {
     bool capture_failed;
     bool is_calibrating;
     bool debug_topre;
-    bool changed;
 #ifdef HHKB_CHATTER_TRAP
     uint16_t trap_dt; // time from the previous release (or column switch) to this sample's release
 #endif
@@ -266,7 +265,6 @@ static void trap_store(uint8_t key, uint16_t val, uint16_t dt) {
 __attribute__((section(".RamFunc"), optimize("O2"), noinline))
 static void scan_process(scan_ctx_t *ctx, uint8_t col, uint8_t row, uint16_t val) {
     matrix_row_t *matrix_row = &ctx->matrix[row];
-    matrix_row_t prev_row = *matrix_row;
     rt_key_t *key = &s_rt_keys[col][row];
     bool is_pressed;
 
@@ -302,7 +300,6 @@ static void scan_process(scan_ctx_t *ctx, uint8_t col, uint8_t row, uint16_t val
 
     if (is_pressed) *matrix_row |= (matrix_row_t)(1U << col);
     else *matrix_row &= (matrix_row_t)~(1U << col);
-    if (*matrix_row != prev_row) ctx->changed = true;
 #ifdef HHKB_CHATTER_TRAP
     // The key processed here is the one sampled last, so trap_dt is still its own.
     if (__builtin_expect((s_trap_watch[col] >> row) & 1U, 0))
@@ -497,6 +494,31 @@ void hhkb_trap_print_status(void) {
 }
 #endif
 
+// Keys the last scan found down, before the press confirmation.
+static matrix_row_t s_scan_down[MATRIX_ROWS];
+
+// Reports a scan's result. On USB power a press needs two scans in a row: on the way down a
+// reading can jump past the actuation point for one scan and come back, which typed the key twice
+// (0.3 % of presses, also with 4x oversampling). A release is reported at once. Battery scans are
+// 11 ms apart, a second one would add too much delay. Works on whole rows after the scan: the time
+// per key, on which the readings depend, stays the same.
+__attribute__((noinline)) static bool scan_report(matrix_row_t matrix[MATRIX_ROWS]) {
+    static matrix_row_t previous[MATRIX_ROWS];
+    bool confirm = true;
+#ifdef HHKB_HYBRID
+    confirm = !hhkb_hybrid_on_battery();
+#endif
+    bool changed = false;
+    for (uint8_t row = 0; row < MATRIX_ROWS; row++) {
+        matrix_row_t down = s_scan_down[row];
+        matrix_row_t reported = confirm ? (matrix_row_t)(down & previous[row]) : down;
+        previous[row] = down;
+        if (reported != matrix[row]) changed = true;
+        matrix[row] = reported;
+    }
+    return changed;
+}
+
 __attribute__((section(".RamFunc"), optimize("O2")))
 bool hhkb_matrix_scan_raw(matrix_row_t current_matrix[]) {
 #ifdef HHKB_HYBRID
@@ -526,7 +548,7 @@ bool hhkb_matrix_scan_raw(matrix_row_t current_matrix[]) {
     GPIOB->BRR  = (1U << 15);
 
     scan_ctx_t ctx = {
-        .matrix = current_matrix,
+        .matrix = s_scan_down,
         .curve = ec_curve_lut,
         .capture = hhkb_cal_is_capturing_baseline(),
         .is_calibrating = hhkb_is_calibrating(),
@@ -612,7 +634,7 @@ bool hhkb_matrix_scan_raw(matrix_row_t current_matrix[]) {
     if (ctx.is_calibrating) scan_calibrate_deferred(ctx.capture);
 #endif
     bool capture = ctx.capture, capture_failed = ctx.capture_failed;
-    bool changed = ctx.changed;
+    bool changed = scan_report(current_matrix);
 
     if (capture) {
         // A missing sample must not bias the 16-frame baseline average.

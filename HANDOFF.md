@@ -6,7 +6,34 @@ Hardware: the owner's **HHKB Hybrid ANSI** (AHUX01), USB, VIA in Chrome. The own
 files built from the stock `HHKB800_FW_A048.hfb` plus our STM32 `.bin` (`tools/hhkb/patch_hybrid_hfb.py`
 or `tools/hhkb/hhkb.html`). Built files live in `build/` (ignored by git); rebuild them as needed.
 
-## Next session: chatter trap on hardware (2026-12-15)
+## Session of 2026-12-29: press confirmation (branch `claude/trusting-hypatia-bd8j39`)
+
+- **The chatter trap build `6e231d8` made the keyboard unusable on hardware**; do not flash it. It was
+  responsive at first; delays came after calibration, reopening the HID Console and "Print status",
+  and it hardly reacted once VIA was closed. Reading of the code and emulation (not measured):
+  `hhkb_trap_poll` formats a whole line (about 1 ms of CPU) before it checks for room in the 128 B
+  console, up to 1000 times per event when nobody reads the console. `hhkb_trap_post_scan` also
+  costs 31-49 us per scan, which the +13 us figure below leaves out. At 1000 Hz this leaves the USB
+  task almost no CPU. The trap is no longer needed; it can be removed.
+- **4x oversampling does not cure double activations.** Capture `test_final` (`0410826`, 500 Hz,
+  oversampling on, RT off): 13 of 4815 presses (0.27 %; 0.28 % without oversampling). Every one starts
+  with a press of exactly one scan; the key is then up for 1 scan (11 cases), 5 or 9 scans. None on
+  release, no tie to one key or to other held keys. Shortest real press: 12 ms. USB is fine (96 % of
+  burst gaps 2 ms).
+- **Fix:** `scan_report` in `classic_matrix.c` reports a press only when two scans in a row see the
+  key down (USB power only; battery scans are 11 ms apart). On that capture it removes 13 of 13 and
+  loses no real press; confirming releases instead would remove 11. Cost: one scan period per press.
+  It works on whole rows after the scan; a per-key version cost 19 us per scan. Emulated Hybrid ANSI
+  scan 746 us (755 before), 906 us with oversampling. The USB sleep probe scans twice, since one
+  scan cannot report a press. Test: `tests/hhkb_classic/test_press_confirm.py`. The cause of the
+  one-scan jumps is still unknown. With RT on, a one-scan jump *up* of a held key still gives a
+  release and a new press.
+- **Next:** the owner flashes this build (first GCC 16.2 build without the trap: recalibrate, check
+  Bluetooth, sleep/wake, saved settings) and repeats the 500 Hz capture (3000+ presses), then one
+  with RT on. If good, 1000 Hz (item 8) is worth another look: the confirmation costs 1 ms there
+  against 2 ms at 500 Hz, if one-scan jumps do not last two scans at 1000 Hz.
+
+## Chatter trap on hardware (2026-12-15; failed, see above)
 
 Goal: see the ADC samples of a key that changes state twice within a few scans (open item 7)
 before choosing a fix. The USB captures cannot show more (see "Results of the 2026-12-15 session").

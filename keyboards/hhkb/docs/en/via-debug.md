@@ -135,6 +135,7 @@ Outside an explicit calibration session, baseline and peak remain fixed: runtime
 
 - **Actuation point:** Actuation depth (0.1–4.0 mm in 0.1 mm steps). Single keys can override it in the **Key actuation** tab.
 - **Release hysteresis:** Classic mode release buffer (0.1–4.0 mm in 0.1 mm steps).
+- **Press confirmation (always on over USB):** A press is reported when two scans in a row read the key as pressed, so a one-scan jump of the reading no longer types a key twice. This adds one scan period to each press (2 ms at 500 Hz, 1 ms at 1000 Hz, 20 ms at 50 Hz); a release is reported at once. Battery (Bluetooth) scans, 11 ms apart, report a press from a single scan.
 - **Settings EEPROM:** Availability of EEPROM storage (`Writable` / `Occupied`).
 
 ### 3. Rapid Trigger
